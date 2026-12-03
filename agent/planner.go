@@ -588,12 +588,10 @@ func (p *Planner) planOnce(ctx context.Context, taskID int64, as *db.AssetStore,
 	goal = effectiveGoal
 	if os.Getenv("ARTEX_RULE_ENGINE") == "1" {
 		var state planner2.GraphState
-		if as != nil {
-			if roots, rootErr := as.QueryByTask(taskID, "root_domain", 1, 0); rootErr != nil {
-				log.Printf("[planner] task %d: planner2 seed domain query failed: %v", taskID, rootErr)
-			} else if len(roots) > 0 {
-				state.SeedDomain = roots[0].Domain
-			}
+		if seed, seedErr := ruleSeedDomain(as, taskID); seedErr != nil {
+			log.Printf("[planner] task %d: planner2 has no seed domain: %v", taskID, seedErr)
+		} else {
+			state.SeedDomain = seed
 		}
 		if intents, intentErr := ts.ListByKind("intent", 0); intentErr != nil {
 			log.Printf("[planner] task %d: planner2 intent query failed: %v", taskID, intentErr)

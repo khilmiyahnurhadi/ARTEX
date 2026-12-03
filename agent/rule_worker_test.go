@@ -42,7 +42,7 @@ func (p *ruleProvider) Complete(context.Context, llm.CompletionRequest) (llm.Mes
 }
 
 type ruleHooks struct {
-	deny   bool
+	deny   string // tool name to block
 	names  []string
 	inputs []string
 }
@@ -50,7 +50,7 @@ type ruleHooks struct {
 func (h *ruleHooks) PreToolUse(_ context.Context, name string, input []byte) (bool, string, []byte) {
 	h.names = append(h.names, name)
 	h.inputs = append(h.inputs, string(input))
-	return h.deny, "denied by test", nil
+	return h.deny == name, "denied by test", nil
 }
 func (h *ruleHooks) PostToolUse(context.Context, string, []byte, []byte, bool) {}
 func (h *ruleHooks) Stop(context.Context, []llm.Message) (bool, []string, string) {
@@ -93,6 +93,7 @@ func TestRuleWorker(t *testing.T) {
 		taskID int64
 		store  *db.ExplorationStore
 		intent *db.Node
+		acts   []db.Activity
 	}
 	setup := func(t *testing.T, mode string, tamper func([]string) []string) *env {
 		t.Helper()
@@ -102,22 +103,14 @@ func TestRuleWorker(t *testing.T) {
 			t.Fatal(err)
 		}
 		cleanAssets := func() {
-			_, _ = d.Exec(`DELETE FROM assets WHERE domain LIKE '%rule-worker.example.com' OR domain='rule-intel.example.net' OR root_domain='example.com' AND domain LIKE '%rule-worker%'`)
+			_, _ = d.Exec(`DELETE FROM assets WHERE domain LIKE '%rule-worker.example.com' OR domain IN ('rule-intel.example.net','rule-outofscope.example.org') OR root_domain='rule-outofscope.example.org'`)
 		}
 		cleanAssets()
 		t.Cleanup(func() { _ = d.DeleteTask(task.ID); cleanAssets() })
-		seedTS := NewToolSet(d.Exploration(task.ExplorationID), "seed")
-		seedTS.SetTaskID(task.ID)
-		seedTS.SetAssetStore(d.Assets(), d.Companies())
-		res, err := seedTS.insertAssets().Call(context.Background(), []byte(`{"assets":[{"type":"root_domain","domain":"`+ruleSeed+`"}]}`), nil)
-		if err != nil || res.IsError {
-			t.Fatalf("seed: %v %s", err, res.Flatten())
+		if _, err := d.Assets().AddOperatorScope(task.ID, "subdomain", ruleSeed, ""); err != nil {
+			t.Fatal(err)
 		}
-		roots, err := d.Assets().QueryByTask(task.ID, "root_domain", 1, 0)
-		if err != nil || len(roots) == 0 {
-			t.Fatalf("seed domain: %v %v", roots, err)
-		}
-		rule, ok := planner2.Evaluate(planner2.GraphState{SeedDomain: roots[0].Domain}, planner2.ReconRules)
+		rule, ok := planner2.Evaluate(planner2.GraphState{SeedDomain: ruleSeed}, planner2.ReconRules)
 		if !ok {
 			t.Fatal("no rule fired")
 		}
@@ -151,7 +144,8 @@ func TestRuleWorker(t *testing.T) {
 		return &env{ctx: ctx, w: w, prov: prov, hooks: &ruleHooks{}, runner: runner, taskID: task.ID, store: store, intent: intent}
 	}
 	run := func(e *env) (harness.TerminalReason, WriteCounts, error) {
-		return e.w.Execute(e.ctx, "worker-1", e.taskID, d.Assets(), e.store, e.intent, e.hooks, nil, nil, nil)
+		emit := func(a db.Activity) { e.acts = append(e.acts, a) }
+		return e.w.Execute(e.ctx, "worker-1", e.taskID, d.Assets(), e.store, e.intent, e.hooks, emit, nil, nil)
 	}
 	refused := func(t *testing.T, e *env, want string, execs int) {
 		t.Helper()
@@ -166,9 +160,19 @@ func TestRuleWorker(t *testing.T) {
 			t.Fatalf("runner calls %d (want %d), provider calls %d", e.runner.calls, execs, e.prov.calls)
 		}
 	}
+	exec := func(t *testing.T, query string, args ...any) {
+		t.Helper()
+		if _, err := d.Exec(query, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
 
 	t.Run("success", func(t *testing.T) {
 		e := setup(t, sandbox.ModeRequired, nil)
+		// A newer root_domain outside the approved scope must not become the seed.
+		if _, err := d.Assets().UpsertRootDomain(db.UpsertRootDomainReq{Domain: "rule-outofscope.example.org", TaskID: e.taskID}); err != nil {
+			t.Fatal(err)
+		}
 		reason, wrote, err := run(e)
 		if err != nil || reason != harness.ReasonCompleted {
 			t.Fatalf("reason %q, err %v", reason, err)
@@ -176,8 +180,17 @@ func TestRuleWorker(t *testing.T) {
 		if wrote.Assets != 1 || wrote.Facts != 1 || wrote.Findings != 0 {
 			t.Fatalf("wrote %+v, want 1 asset, 1 fact", wrote)
 		}
-		if e.prov.calls != 0 || e.runner.calls != 1 || !slices.Equal(e.hooks.names, []string{"Bash"}) {
+		if e.prov.calls != 0 || e.runner.calls != 1 || !slices.Equal(e.hooks.names, []string{"Bash", "ingest_bbot"}) {
 			t.Fatalf("provider %d, runner %d, gate %v", e.prov.calls, e.runner.calls, e.hooks.names)
+		}
+		var calls []string
+		for _, a := range e.acts {
+			if a.Kind == "tool_use" || a.Kind == "tool_result" {
+				calls = append(calls, a.Kind+" "+a.Tool)
+			}
+		}
+		if want := []string{"tool_use Bash", "tool_result Bash", "tool_use ingest_bbot", "tool_result ingest_bbot"}; !slices.Equal(calls, want) {
+			t.Fatalf("activity %q, want %q", calls, want)
 		}
 		command := e.runner.req.Argv[2]
 		if e.runner.req.Argv[0] != "bash" || !strings.HasPrefix(command, "bbot -s "+ruleSeed+" ") ||
@@ -194,8 +207,39 @@ func TestRuleWorker(t *testing.T) {
 	})
 	t.Run("gate deny", func(t *testing.T) {
 		e := setup(t, sandbox.ModeRequired, nil)
-		e.hooks.deny = true
-		refused(t, e, "command blocked", 0)
+		e.hooks.deny = "Bash"
+		refused(t, e, "Bash blocked", 0)
+	})
+	t.Run("ingest gate deny", func(t *testing.T) {
+		e := setup(t, sandbox.ModeRequired, nil)
+		e.hooks.deny = "ingest_bbot"
+		refused(t, e, "ingest_bbot blocked", 1)
+		var n int
+		if err := d.QueryRow(`SELECT count(*) FROM assets WHERE domain='a.rule-worker.example.com'`).Scan(&n); err != nil || n != 0 {
+			t.Fatalf("%d assets written after a denied ingest (err %v)", n, err)
+		}
+	})
+	t.Run("no approved scope", func(t *testing.T) {
+		e := setup(t, sandbox.ModeRequired, nil)
+		exec(t, `UPDATE task_scope SET approved_by_operator=false WHERE task_id=$1`, e.taskID)
+		refused(t, e, "no operator-approved scope domain", 0)
+	})
+	t.Run("expanded scope", func(t *testing.T) {
+		e := setup(t, sandbox.ModeRequired, nil)
+		exec(t, `UPDATE task_scope SET expanded=true WHERE task_id=$1`, e.taskID)
+		refused(t, e, "no operator-approved scope domain", 0)
+	})
+	t.Run("two approved domains", func(t *testing.T) {
+		e := setup(t, sandbox.ModeRequired, nil)
+		if _, err := d.Assets().AddOperatorScope(e.taskID, "subdomain", "second.rule-worker.example.com", ""); err != nil {
+			t.Fatal(err)
+		}
+		refused(t, e, "ambiguous", 0)
+	})
+	t.Run("seed starting with dash", func(t *testing.T) {
+		e := setup(t, sandbox.ModeRequired, nil)
+		exec(t, `UPDATE task_scope SET domain='-rule-worker.example.com' WHERE task_id=$1`, e.taskID)
+		refused(t, e, `starts with "-"`, 0)
 	})
 	t.Run("sandbox not required", func(t *testing.T) {
 		refused(t, setup(t, "off", nil), "ARTEX_SANDBOX=required", 0)

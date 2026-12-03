@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"iter"
+	"strings"
 	"testing"
 
 	"github.com/Autumn-27/artex/db"
@@ -36,13 +37,43 @@ func TestPlannerRuleEngine(t *testing.T) {
 	t.Cleanup(func() { _ = d.DeleteTask(task.ID) })
 	ts := d.Exploration(task.ExplorationID)
 	as := d.Assets()
-	if _, err := as.UpsertRootDomain(db.UpsertRootDomainReq{Domain: "seed.example.com", TaskID: task.ID}); err != nil {
+	// A newer root_domain asset outside the scope must never be queued as the seed.
+	if _, err := as.UpsertRootDomain(db.UpsertRootDomainReq{Domain: "outofscope.example.org", TaskID: task.ID}); err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _, _ = d.Exec(`DELETE FROM assets WHERE domain='outofscope.example.org'`) })
 
 	provider := &ruleEngineProbeProvider{t: t}
 	p := NewPlanner(provider, "fixture", t.TempDir(), nil, 100000, 4)
 	p.SetNonStreaming(func() bool { return true })
+
+	noIntent := func(t *testing.T) {
+		t.Helper()
+		_, reason, err := p.planOnce(t.Context(), task.ID, as, ts, "Enumerate subdomains of seed.example.com", nil, nil, nil)
+		if err != nil || reason != "planner2: no rule fired" {
+			t.Fatalf("reason=%q err=%v, want no rule fired", reason, err)
+		}
+		if intents, err := ts.ListByKind("intent", 0); err != nil || len(intents) != 0 {
+			t.Fatalf("%d intents queued (err %v), want none", len(intents), err)
+		}
+	}
+	scope := func(t *testing.T, domain string) {
+		t.Helper()
+		if _, err := as.AddOperatorScope(task.ID, "subdomain", domain, ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	t.Run("no approved scope queues nothing", noIntent)
+
+	t.Run("two approved domains queue nothing", func(t *testing.T) {
+		scope(t, "seed.example.com")
+		scope(t, "other.example.com")
+		noIntent(t)
+		if _, err := d.Exec(`DELETE FROM task_scope WHERE task_id=$1 AND domain='other.example.com'`, task.ID); err != nil {
+			t.Fatal(err)
+		}
+	})
 
 	t.Run("fires rule and queues intent", func(t *testing.T) {
 		met, reason, err := p.planOnce(t.Context(), task.ID, as, ts, "Enumerate subdomains of seed.example.com", nil, nil, nil)
@@ -70,6 +101,9 @@ func TestPlannerRuleEngine(t *testing.T) {
 				t.Fatal(err)
 			}
 			if payload["rule"] == "bbot-passive-subdoms" {
+				if s, _ := payload["summary"].(string); !strings.Contains(s, " -s seed.example.com ") {
+					t.Fatalf("queued seed is not the approved domain: %q", s)
+				}
 				found = true
 			}
 		}

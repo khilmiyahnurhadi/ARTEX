@@ -3,7 +3,8 @@ package agent
 // The rule-engine worker (ADR 0001 slice 3): a planner2-origin intent runs as one
 // fixed command, with no LLM call. It keeps the three controls of an LLM Bash
 // call: the PreToolUse gate on the same tool name and input, execution in the
-// task sandbox only, and the recording-proxy environment.
+// task sandbox only, and the recording-proxy environment. The ingest of its
+// output passes the same gate as an ingest_bbot call.
 
 import (
 	"context"
@@ -52,6 +53,28 @@ func shellJoin(argv []string) string {
 	return strings.Join(out, " ")
 }
 
+// ruleSeedDomain is the seed of the planner's and the worker's rule commands: the
+// task's single operator-approved scope domain. Assets are not consulted, since
+// an upsert can create a root_domain that is out of scope.
+func ruleSeedDomain(as *db.AssetStore, taskID int64) (string, error) {
+	if as == nil {
+		return "", errors.New("no asset store")
+	}
+	domains, err := as.OperatorSeedDomains(taskID)
+	if err != nil {
+		return "", fmt.Errorf("seed domain query: %w", err)
+	}
+	switch {
+	case len(domains) == 0:
+		return "", errors.New("task has no operator-approved scope domain")
+	case len(domains) > 1:
+		return "", errors.New("task has more than one operator-approved scope domain: the seed is ambiguous")
+	case strings.HasPrefix(domains[0], "-"):
+		return "", fmt.Errorf("seed domain %q starts with \"-\"", domains[0])
+	}
+	return domains[0], nil
+}
+
 // resolveRuleIntent rebuilds the command from the rule table and the task's seed
 // domain. The stored payload only names the rule: a payload whose skill, argv or
 // workdir differs from the rebuilt one is rejected.
@@ -70,19 +93,9 @@ func resolveRuleIntent(taskID int64, as *db.AssetStore, intent *db.Node) (planne
 	if i < 0 {
 		return none, fmt.Errorf("unknown rule %q", p.Rule)
 	}
-	if as == nil {
-		return none, errors.New("no asset store")
-	}
-	roots, err := as.QueryByTask(taskID, "root_domain", 1, 0)
+	seed, err := ruleSeedDomain(as, taskID)
 	if err != nil {
-		return none, fmt.Errorf("seed domain query: %w", err)
-	}
-	if len(roots) == 0 || roots[0].Domain == "" {
-		return none, errors.New("task has no seed domain")
-	}
-	seed := roots[0].Domain
-	if strings.HasPrefix(seed, "-") {
-		return none, fmt.Errorf("seed domain %q starts with \"-\"", seed)
+		return none, err
 	}
 	want, ok := planner2.ReconRules[i].Action(planner2.GraphState{SeedDomain: seed})
 	if !ok {
@@ -182,24 +195,33 @@ func (w *Worker) executeRuleIntent(ctx context.Context, name string, taskID int6
 	spillDir := TaskToolOutputDir(w.workDir, taskID, runDir)
 	hooks = SpillHooks(hooks, spillDir)
 
-	callID := "rule-" + rand.Text()
-	trace.Start(callID, "Bash", input)
-	record(db.Activity{Kind: "tool_use", Tool: "Bash", ToolUseID: callID, Summary: "Bash " + firstLine(string(input), 200), Detail: string(input)})
-	toolResult := func(out string, isError bool) {
-		trace.Complete(callID, out, isError)
-		record(db.Activity{Kind: "tool_result", Tool: "Bash", ToolUseID: callID, IsError: isError, Summary: firstLine(out, 200), Detail: out})
+	// gate records one tool call and passes it through PreToolUse. toolResult
+	// closes the call's activity and trace; on an error the call must not run.
+	gate := func(tool string, input []byte) (callID string, toolResult func(string, bool), err error) {
+		callID = "rule-" + rand.Text()
+		trace.Start(callID, tool, input)
+		record(db.Activity{Kind: "tool_use", Tool: tool, ToolUseID: callID, Summary: tool + " " + firstLine(string(input), 200), Detail: string(input)})
+		toolResult = func(out string, isError bool) {
+			trace.Complete(callID, out, isError)
+			record(db.Activity{Kind: "tool_result", Tool: tool, ToolUseID: callID, IsError: isError, Summary: firstLine(out, 200), Detail: out})
+		}
+		block, msg, updated := hooks.PreToolUse(ctx, tool, input)
+		if !block && len(updated) > 0 && string(updated) != string(input) {
+			block, msg = true, "the gate rewrote the input of a fixed rule call"
+		}
+		if block {
+			toolResult("Blocked by hook: "+msg, true)
+			return callID, toolResult, fmt.Errorf("%s blocked: %s", tool, msg)
+		}
+		if err := ctx.Err(); err != nil {
+			toolResult(err.Error(), true)
+			return callID, toolResult, err
+		}
+		return callID, toolResult, nil
 	}
 
-	block, msg, updated := hooks.PreToolUse(ctx, "Bash", input)
-	if !block && len(updated) > 0 && string(updated) != string(input) {
-		block, msg = true, "the gate rewrote the input of a fixed rule command"
-	}
-	if block {
-		toolResult("Blocked by hook: "+msg, true)
-		return fail(fmt.Errorf("command blocked: %s", msg))
-	}
-	if err := ctx.Err(); err != nil {
-		toolResult(err.Error(), true)
+	callID, toolResult, err := gate("Bash", input)
+	if err != nil {
 		return fail(err)
 	}
 
@@ -236,11 +258,19 @@ func (w *Worker) executeRuleIntent(ctx context.Context, name string, taskID int6
 	if err != nil {
 		return fail(err)
 	}
+	_, ingestResult, err := gate("ingest_bbot", ingestIn)
+	if err != nil {
+		return fail(err)
+	}
 	ingested, err := tsx.ingestBbot().Call(ctx, ingestIn, &actool.ToolContext{WorkingDir: runDir})
 	if err != nil {
+		ingestResult(err.Error(), true)
 		return fail(fmt.Errorf("ingest: %w", err))
 	}
 	summary := ingested.Flatten()
+	ingestRaw, _ := json.Marshal(summary)
+	hooks.PostToolUse(ctx, "ingest_bbot", ingestIn, ingestRaw, ingested.IsError)
+	ingestResult(summary, ingested.IsError)
 	if ingested.IsError {
 		return fail(fmt.Errorf("ingest: %s", summary))
 	}
