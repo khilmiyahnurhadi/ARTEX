@@ -584,6 +584,9 @@ func (p *Planner) planOnce(ctx context.Context, taskID int64, as *db.AssetStore,
 		return false, "", fmt.Errorf("%w: empty task goal and no goals", ErrPlannerEmptyContext)
 	}
 	goal = effectiveGoal
+	if ruleEngineOn() {
+		return p.planRuleRound(taskID, as, ts, emit)
+	}
 	before, err := ts.PlanningSnapshot(ctx)
 	if err != nil {
 		return false, "", err
