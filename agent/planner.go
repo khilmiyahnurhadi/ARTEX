@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -13,6 +14,7 @@ import (
 
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/intercept"
+	"github.com/Autumn-27/artex/planner2"
 	"github.com/Autumn-27/norma/agentcore"
 	"github.com/Autumn-27/norma/harness"
 	"github.com/Autumn-27/norma/llm"
@@ -584,6 +586,58 @@ func (p *Planner) planOnce(ctx context.Context, taskID int64, as *db.AssetStore,
 		return false, "", fmt.Errorf("%w: empty task goal and no goals", ErrPlannerEmptyContext)
 	}
 	goal = effectiveGoal
+	if os.Getenv("ARTEX_RULE_ENGINE") == "1" {
+		var state planner2.GraphState
+		if as != nil {
+			if roots, rootErr := as.QueryByTask(taskID, "root_domain", 1, 0); rootErr != nil {
+				log.Printf("[planner] task %d: planner2 seed domain query failed: %v", taskID, rootErr)
+			} else if len(roots) > 0 {
+				state.SeedDomain = roots[0].Domain
+			}
+		}
+		if intents, intentErr := ts.ListByKind("intent", 0); intentErr != nil {
+			log.Printf("[planner] task %d: planner2 intent query failed: %v", taskID, intentErr)
+		} else {
+			for _, n := range intents {
+				var payload map[string]any
+				if err := json.Unmarshal(n.Payload, &payload); err != nil {
+					continue
+				}
+				if payload["rule"] == "bbot-passive-subdoms" {
+					state.HasPassiveSubdomsScan = true
+					break
+				}
+			}
+		}
+		intent, ok := planner2.Evaluate(state, planner2.ReconRules)
+		if !ok {
+			msg := "planner2: no rule fired"
+			if emit != nil {
+				emit(db.Activity{Worker: "planner", Kind: "result", IsError: false, Summary: msg, Detail: msg})
+			}
+			return false, msg, nil
+		}
+		payload := map[string]any{
+			"rule":    "bbot-passive-subdoms",
+			"skill":   intent.Skill,
+			"argv":    intent.Argv,
+			"workdir": intent.Workdir,
+			"summary": "planner2: " + intent.Skill + " " + strings.Join(intent.Argv, " "),
+		}
+		if _, err := ts.AddIntent(payload, 0, nil, "planner2"); err != nil {
+			msg := fmt.Sprintf("task %d: planner2 failed to record intent: %v", taskID, err)
+			log.Printf("[planner] %s", msg)
+			if emit != nil {
+				emit(db.Activity{Worker: "planner", Kind: "result", IsError: true, Summary: msg, Detail: msg})
+			}
+			return false, "", err
+		}
+		msg := "planner2: queued " + intent.Skill
+		if emit != nil {
+			emit(db.Activity{Worker: "planner", Kind: "result", IsError: false, Summary: msg, Detail: msg})
+		}
+		return false, msg, nil
+	}
 	before, err := ts.PlanningSnapshot(ctx)
 	if err != nil {
 		return false, "", err
