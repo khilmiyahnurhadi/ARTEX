@@ -70,7 +70,7 @@ git -C ~/labs-local/ARTEX merge --ff-only upstream/main
 git -C ~/labs-local/ARTEX push origin main
 
 # 3. preview what will hit fork code
-git -C ~/labs-local/ARTEX log --oneline --no-merges ORIG_HEAD..main -- agent/planner.go agent/worker.go db/task_scope.go .gitignore
+git -C ~/labs-local/ARTEX log --oneline --no-merges ORIG_HEAD..main -- agent/planner.go agent/worker.go
 git -C ~/labs-local/ARTEX diff --stat ORIG_HEAD..main -- agent/sandbox.go agent/bbot_ingest_tool.go guard/ intercept/
 
 # 4. merge into the integration branch
@@ -100,10 +100,8 @@ Command: `git diff --name-status 507309c9..HEAD` (M = modified upstream file) an
 
 | File | Lines added | Where | Upstream commits, all time | Last 30 days | Commits touching the patched region |
 |---|---|---|---|---|---|
-| `agent/planner.go` | 52 (incl. 2 import lines) | `planOnce`, lines 589-638 | 80 | 41 | 9 total, 5 in Nov (lines 560-600) |
+| `agent/planner.go` | 3 | `planOnce` hook, lines 589-591 | 80 | 41 | 9 total, 5 in Nov (lines 560-600) |
 | `agent/worker.go` | 3 | `execute`, lines 566-568 | 93 | 40 | 9 total, 5 since 2026-11-17 (lines 560-575) |
-| `db/task_scope.go` | 23 | new method after `AddOperatorScope`, lines 190-211 | 21 | 12 | 4 total, 2 since 2026-11-30 (lines 180-195) |
-| `.gitignore` | 3 | end of file (`.handoff/`) | 17 | 4 | end-of-file appends conflict whenever upstream also appends |
 
 Commands behind the numbers (run against `507309c9`; `--since` is committer date):
 
@@ -112,18 +110,14 @@ git rev-list --count --no-merges 507309c9 -- agent/planner.go                   
 git rev-list --count --no-merges --since=2026-11-03 507309c9 -- agent/planner.go   # 41
 git rev-list --count --no-merges 507309c9 -- agent/worker.go                       # 93
 git rev-list --count --no-merges --since=2026-11-03 507309c9 -- agent/worker.go    # 40
-git rev-list --count --no-merges 507309c9 -- db/task_scope.go                      # 21
-git rev-list --count --no-merges --since=2026-11-03 507309c9 -- db/task_scope.go   # 12
-git rev-list --count --no-merges 507309c9 -- .gitignore                            # 17
-git rev-list --count --no-merges --since=2026-11-03 507309c9 -- .gitignore         # 4
 git log -s --no-merges --format='%h %cs %s' -L 560,600:agent/planner.go 507309c9   # 9 commits
 git log -s --no-merges --format='%h %cs %s' -L 560,575:agent/worker.go 507309c9    # 9 commits
-git log -s --no-merges --format='%h %cs %s' -L 180,195:db/task_scope.go 507309c9   # 4 commits
 ```
 
 Fork-new files (no textual conflict possible, but compile-coupled to upstream internals):
-`agent/rule_worker.go`, `agent/rule_worker_test.go`, `agent/planner_rule_engine_test.go`,
-`planner2/*`, `docs/adr/0001-*`. `rule_worker.go` calls unexported `agent` symbols
+`agent/rule_planner.go`, `agent/rule_worker.go`, `agent/rule_worker_test.go`,
+`agent/planner_rule_engine_test.go`, `db/operator_seed_domains.go`, `planner2/*`,
+`docs/adr/0001-*`. `rule_worker.go` calls unexported `agent` symbols
 (`NewToolSet`, `ensureRunDir`, `containerWorkdir`, `clampMaxDuration`,
 `formatSandboxExecResult`, `proxyEnv`, `ingestBbot`, `SandboxRunInfoFromContext`). Files that
 define them changed in 13 commits in 30 days:
@@ -131,16 +125,20 @@ define them changed in 13 commits in 30 days:
 The gate it relies on (`guard/guard.go`, `intercept/intercept.go`) changed in 29:
 `git rev-list --count --no-merges --since=2026-11-03 507309c9 -- guard/guard.go intercept/intercept.go`.
 
-### 5.2 Shrink the seams (next fork slice)
+### 5.2 Seams as built
 
-Target: under 10 changed lines in upstream files, every one a single call.
+Upstream files carry 6 added lines in total, in two 3-line hooks.
 
-| Today | Move to | Upstream lines left |
+| Upstream file | Hook | Fork code it calls |
 |---|---|---|
-| 52-line block in `planOnce` + `os`, `planner2` imports | new `agent/rule_planner.go` with `func (p *Planner) planRuleRound(...) (bool, string, error)`; `planOnce` keeps `if ruleEngineOn() { return p.planRuleRound(ctx, taskID, as, ts, emit) }` | 3 |
-| 3-line dispatch in `execute` | keep as is | 3 |
-| `OperatorSeedDomains` in `db/task_scope.go` | new file `db/operator_seed_domains.go`, same package | 0 |
-| `.handoff/` in `.gitignore` | `.git/info/exclude` (local, not versioned) | 0 |
+| `agent/planner.go` | `if ruleEngineOn() { return p.planRuleRound(taskID, as, ts, emit) }` in `planOnce` | `agent/rule_planner.go` |
+| `agent/worker.go` | `if ruleIntentSelected(intent) { return w.executeRuleIntent(...) }` at the top of `execute` | `agent/rule_worker.go` |
+
+The `planOnce` hook is not at function entry: it stays after the empty-context checks.
+
+`OperatorSeedDomains` lives in `db/operator_seed_domains.go` (same package, no upstream
+line). `.handoff/` is ignored through `.git/info/exclude`, which is not versioned: add the
+line again in every new clone.
 
 Rules for new fork code:
 
@@ -228,7 +226,7 @@ drops to new files only.
 ## 9. Where the conflict risk is
 
 1. `agent/planner.go` `planOnce` region: 41 commits in 30 days on the file, 5 in the patched
-   region in November. Highest textual risk until the seam in 5.2 lands.
+   region in November. Highest textual risk, now limited to the 3-line hook in 5.2.
 2. `agent/worker.go` `execute` signature: the 3-line hook passes 11 arguments; any signature
    change upstream breaks the call (compile error, not a silent bug).
 3. Unexported `agent` internals used by `rule_worker.go`: compile breaks, not textual

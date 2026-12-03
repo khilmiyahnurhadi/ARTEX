@@ -66,6 +66,3 @@ posture-runs/
 
 # benchmark runner output (one dir per run)
 benchmark-results/
-
-# local session handoffs (not for upstream)
-.handoff/

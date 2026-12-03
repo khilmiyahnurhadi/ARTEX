@@ -57,18 +57,19 @@ Components (all paths relative to repo root):
 | Panel entry point | `cmd/artex/main.go` | Process, flags, config snapshot | no |
 | HTTP API, orchestration | `server/routes.go`, `server/manager.go`, `server/engine.go` | Routes, task lifecycle, planner and worker loops (`Engine.Run`) | no |
 | Per-task agent bundle | `server/task_llm.go:788-817` (`agentsForTask`) | Builds `agent.Planner`/`agent.Worker` from LLM runtimes | no |
-| Planner | `agent/planner.go` (`planOnce`) | LLM planning round; fork branch at lines 589-638 | yes (+52) |
+| Planner | `agent/planner.go` (`planOnce`) | LLM planning round; fork hook at lines 589-591 | yes (+3) |
 | Worker | `agent/worker.go` (`execute`) | LLM execution round; fork dispatch at lines 566-568 | yes (+3) |
 | Rule engine | `planner2/engine.go`, `planner2/types.go`, `planner2/recon_rules.go` | Pure-Go `Evaluate(GraphState, []Rule)`; one rule | new |
+| Rule planner | `agent/rule_planner.go` | Builds `GraphState`, evaluates the rule table, queues the intent | new |
 | Rule worker | `agent/rule_worker.go` | Rebuilds the command from the rule table, gates, runs in sandbox, ingests | new |
-| Seed scope query | `db/task_scope.go:190-211` (`OperatorSeedDomains`) | Operator-approved, non-expanded domain scope (max 2 rows) | yes (+23) |
+| Seed scope query | `db/operator_seed_domains.go` (`OperatorSeedDomains`) | Operator-approved, non-expanded domain scope (max 2 rows) | new |
 | Approval gate | `guard/guard.go`, `intercept/intercept.go`, `intercept/target_gate.go` | Rule match, target gate, ask/deny/allow, audit history | no |
 | Fallback judge | `server/intercept.go:37` → `intercept.Judge` (`intercept/intercept.go:607`) | LLM verdict for calls no rule matched | no |
 | Sandbox client | `agent/sandbox.go` (`ExecInSandbox`), `sandbox/client.go` | Sends argv to the runner; fails closed with `ARTEX_SANDBOX=required` | no |
 | Runner, worker, egress | `cmd/artex-runner`, `cmd/artex-exec-wrap`, `cmd/artex-egress-proxy`, `Dockerfile.worker`, `Dockerfile.egress-proxy` | Per-task container + scope-allowlist proxy ([SANDBOX.md](../SANDBOX.md)) | no |
 | Ingest | `agent/bbot_ingest.go`, `agent/bbot_ingest_tool.go` | bbot `output.json` → assets and facts | no (reused) |
 | Recording proxy, evidence | `traffic/`, `evidence/` | MITM capture tied to findings | no |
-| Persistence | `db/` (`schema.sql`, `migrations/`) | Asset and exploration graphs | yes (one method) |
+| Persistence | `db/` (`schema.sql`, `migrations/`) | Asset and exploration graphs | no (one new file) |
 | LLM stack | `agent/provider.go`, `llmpool/`, `llmrec/`, Norma (`go.mod:83` replace → `BaaRai/Norma v0.4.13`) | Providers, rotation, recording | no |
 | Outputs | `report/`, `notify/` | Reports and notifications | no |
 | Skills | `skills/*/SKILL.md` | Prose for the LLM; `bbot-recon` is the one ported to a rule | no |
@@ -156,7 +157,7 @@ Not built / open gaps:
 | G6 | Rule mode is not model-free: the engine idles without a resolvable LLM profile for every agent key, and the planner needs open goals | `server/task_llm.go:762-779`, `server/engine.go:1110,1134`, `agent/planner.go:581-586` | this review, to test (U1) |
 | G7 | bbot is installed in the panel image only, not in the worker image the sandbox uses; passive sources are outside the task egress allowlist | `Dockerfile:240-262` vs `Dockerfile.worker` (no bbot); [SANDBOX.md](../SANDBOX.md) egress policy | this review, to test (U2, U3) |
 | G8 | Placeholders: `Workdir: "bbot-output"` and a fixed 10 min timeout | `planner2/recon_rules.go` TODOs | code |
-| G9 | No per-task mode; the flag is process-wide, no UI indicator of mode | `os.Getenv` in `agent/planner.go:589`, `agent/rule_worker.go:38` | code |
+| G9 | No per-task mode; the flag is process-wide, no UI indicator of mode | `os.Getenv` in `agent/rule_planner.go` (`ruleEngineOn`), `agent/rule_worker.go:38` | code |
 | G10 | No A/B comparison harness between modes (ADR 0001 pre-mortem 1 relies on it) | none | ADR 0001 |
 
 ## 5. Unknowns and cheap tests
